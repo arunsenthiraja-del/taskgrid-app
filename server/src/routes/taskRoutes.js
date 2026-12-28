@@ -1,8 +1,12 @@
 import express from "express";
 import mongoose from "mongoose";
 import Task from "../models/Task.js";
+import { protect } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
+
+// Every /api/tasks route now requires a valid JWT token
+router.use(protect);
 
 function pickTaskFields(body) {
   const allowed = ["title", "description", "priority", "status", "dueDate"];
@@ -31,10 +35,10 @@ function handleError(res, error) {
   return res.status(500).json({ message: "Internal server error" });
 }
 
-// GET /api/tasks (supports optional ?status=Pending&priority=High&q=express)
+// GET /api/tasks (logged-in user's tasks only)
 router.get("/", async (req, res) => {
   try {
-    const filter = {};
+    const filter = { owner: req.user.id };
     const { status, priority, q } = req.query;
 
     if (status && status !== "All") {
@@ -63,7 +67,7 @@ router.get("/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid task ID" });
     }
 
-    const task = await Task.findById(id);
+    const task = await Task.findOne({ _id: id, owner: req.user.id });
     if (!task) {
       return res.status(404).json({ message: "Task not found" });
     }
@@ -77,7 +81,7 @@ router.get("/:id", async (req, res) => {
 router.post("/", async (req, res) => {
   try {
     const data = pickTaskFields(req.body ?? {});
-    const task = await Task.create(data);
+    const task = await Task.create({ ...data, owner: req.user.id });
     return res.status(201).json(task);
   } catch (error) {
     return handleError(res, error);
@@ -97,10 +101,14 @@ router.patch("/:id", async (req, res) => {
       return res.status(400).json({ message: "No valid fields provided to update" });
     }
 
-    const task = await Task.findByIdAndUpdate(id, updates, {
-      returnDocument: "after",
-      runValidators: true,
-    });
+    const task = await Task.findOneAndUpdate(
+      { _id: id, owner: req.user.id },
+      updates,
+      {
+        returnDocument: "after",
+        runValidators: true,
+      }
+    );
 
     if (!task) {
       return res.status(404).json({ message: "Task not found" });
@@ -119,7 +127,7 @@ router.delete("/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid task ID" });
     }
 
-    const deleted = await Task.findByIdAndDelete(id);
+    const deleted = await Task.findOneAndDelete({ _id: id, owner: req.user.id });
     if (!deleted) {
       return res.status(404).json({ message: "Task not found" });
     }

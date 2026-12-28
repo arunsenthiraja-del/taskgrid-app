@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import { connectDB } from "./config/db.js";
+import authRoutes from "./routes/authRoutes.js";
 import taskRoutes from "./routes/taskRoutes.js";
 
 const app = express();
@@ -20,6 +21,7 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", message: "TaskGrid API is running" });
 });
 
+app.use("/api/auth", authRoutes);
 app.use("/api/tasks", taskRoutes);
 
 app.use((req, res) => {
@@ -36,6 +38,10 @@ app.use((err, req, res, next) => {
 
 async function startServer() {
   try {
+    if (!process.env.JWT_SECRET) {
+      console.error("Missing JWT_SECRET in server/.env");
+      process.exit(1);
+    }
     await connectDB();
     app.listen(PORT, () => {
       console.log(`Server running on http://localhost:${PORT}`);

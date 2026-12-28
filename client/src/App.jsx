@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { createTask, deleteTask, fetchTasks, updateTask } from "./api/taskApi";
+import { fetchCurrentUser, loginUser, registerUser } from "./api/authApi";
+import {
+  clearStoredToken,
+  createTask,
+  deleteTask,
+  fetchTasks,
+  getStoredToken,
+  setStoredToken,
+  updateTask,
+} from "./api/taskApi";
 
 const STORAGE_KEY = "taskgrid_guest_tasks";
 
@@ -67,6 +76,12 @@ const EMPTY_FORM = {
   dueDate: "",
 };
 
+const EMPTY_AUTH_FORM = {
+  name: "",
+  email: "",
+  password: "",
+};
+
 function normalizeTask(task) {
   return {
     ...task,
@@ -103,9 +118,10 @@ function formatDueDate(dateStr) {
 }
 
 export default function App() {
-  const [tasks, setTasks] = useState([]);
-  const [dataSource, setDataSource] = useState("api"); // "api" | "guest"
-  const [isLoading, setIsLoading] = useState(true);
+  const [tasks, setTasks] = useState(() => (getStoredToken() ? [] : loadGuestTasks()));
+  const [dataSource, setDataSource] = useState(() => (getStoredToken() ? "api" : "guest"));
+  const [currentUser, setCurrentUser] = useState(null);
+  const [isLoading, setIsLoading] = useState(() => Boolean(getStoredToken()));
   const [isSaving, setIsSaving] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState(null);
   const [apiError, setApiError] = useState("");
@@ -120,27 +136,64 @@ export default function App() {
   const [formData, setFormData] = useState(EMPTY_FORM);
   const [formError, setFormError] = useState("");
 
-  const loadTasksFromApi = useCallback(async () => {
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState("login"); // "login" | "register"
+  const [authForm, setAuthForm] = useState(EMPTY_AUTH_FORM);
+  const [authError, setAuthError] = useState("");
+  const [isAuthSubmitting, setIsAuthSubmitting] = useState(false);
+
+  const handleSessionExpired = useCallback((message) => {
+    clearStoredToken();
+    setCurrentUser(null);
+    setDataSource("guest");
+    setTasks(loadGuestTasks());
+    setIsModalOpen(false);
+    setEditingTaskId(null);
+    setFormError("");
+    setApiError(
+      message || "Your session expired. Switched to Guest Mode — please log in again."
+    );
+  }, []);
+
+  const loadAuthenticatedBoard = useCallback(async () => {
+    if (!getStoredToken()) {
+      setCurrentUser(null);
+      setDataSource("guest");
+      setTasks(loadGuestTasks());
+      setIsLoading(false);
+      return;
+    }
+
     setIsLoading(true);
     setApiError("");
     try {
-      const data = await fetchTasks();
-      const list = Array.isArray(data) ? data.map(normalizeTask) : [];
+      const meResponse = await fetchCurrentUser();
+      const tasksData = await fetchTasks();
+      const list = Array.isArray(tasksData) ? tasksData.map(normalizeTask) : [];
+      setCurrentUser(meResponse.user);
       setDataSource("api");
       setTasks(list);
     } catch (err) {
-      setDataSource("api");
-      setApiError(
-        err.message || "Could not connect to the backend API (http://localhost:5000)."
-      );
+      if (err.status === 401) {
+        handleSessionExpired(
+          "Your session expired. Switched to Guest Mode — log in again to sync with MongoDB."
+        );
+      } else {
+        setDataSource("api");
+        setApiError(
+          err.message || "Could not connect to the backend API (http://localhost:5000)."
+        );
+      }
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [handleSessionExpired]);
 
   useEffect(() => {
-    loadTasksFromApi();
-  }, [loadTasksFromApi]);
+    if (getStoredToken()) {
+      loadAuthenticatedBoard();
+    }
+  }, [loadAuthenticatedBoard]);
 
   useEffect(() => {
     if (dataSource !== "guest") return;
@@ -152,9 +205,13 @@ export default function App() {
   }, [tasks, dataSource]);
 
   useEffect(() => {
-    if (!isModalOpen) return;
+    if (!isModalOpen && !isAuthModalOpen) return;
     const handleKeyDown = (event) => {
-      if (event.key === "Escape" && !isSaving) {
+      if (event.key !== "Escape") return;
+      if (isAuthModalOpen && !isAuthSubmitting) {
+        setIsAuthModalOpen(false);
+        setAuthError("");
+      } else if (isModalOpen && !isSaving) {
         setIsModalOpen(false);
         setEditingTaskId(null);
         setFormError("");
@@ -162,7 +219,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isModalOpen, isSaving]);
+  }, [isModalOpen, isSaving, isAuthModalOpen, isAuthSubmitting]);
 
   const totalCount = tasks.length;
   const pendingCount = tasks.filter((t) => t.status === "Pending").length;
@@ -186,10 +243,124 @@ export default function App() {
     setFormError("");
   };
 
+  const handleClearFilters = () => {
+    setActiveFilter("All");
+    setPriorityFilter("All");
+    setSearchQuery("");
+  };
+
   const handleUseGuestMode = () => {
     setApiError("");
     setTasks(loadGuestTasks());
     setDataSource("guest");
+  };
+
+  const handleOpenAuthModal = (mode = "login") => {
+    setAuthMode(mode);
+    setAuthForm(EMPTY_AUTH_FORM);
+    setAuthError("");
+    setSidebarOpen(false);
+    setIsAuthModalOpen(true);
+  };
+
+  const handleCloseAuthModal = () => {
+    if (isAuthSubmitting) return;
+    setIsAuthModalOpen(false);
+    setAuthError("");
+  };
+
+  const handleSwitchAuthMode = (mode) => {
+    if (isAuthSubmitting) return;
+    setAuthMode(mode);
+    setAuthForm((prev) => ({ ...prev, password: "" }));
+    setAuthError("");
+  };
+
+  const handleAuthFormChange = (event) => {
+    const { name, value } = event.target;
+    setAuthForm((prev) => ({ ...prev, [name]: value }));
+    if (authError) {
+      setAuthError("");
+    }
+  };
+
+  const handleAuthSubmit = async (event) => {
+    event.preventDefault();
+    const cleanName = authForm.name.trim();
+    const cleanEmail = authForm.email.trim().toLowerCase();
+    const password = authForm.password;
+
+    if (authMode === "register" && !cleanName) {
+      setAuthError("Please enter your name.");
+      return;
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setAuthError("Please enter a valid email address.");
+      return;
+    }
+    if (authMode === "register" && password.length < 6) {
+      setAuthError("Password must be at least 6 characters.");
+      return;
+    }
+    if (authMode === "login" && !password) {
+      setAuthError("Please enter your password.");
+      return;
+    }
+
+    setIsAuthSubmitting(true);
+    setAuthError("");
+    try {
+      const result =
+        authMode === "register"
+          ? await registerUser({ name: cleanName, email: cleanEmail, password })
+          : await loginUser({ email: cleanEmail, password });
+
+      setStoredToken(result.token);
+      setCurrentUser(result.user);
+      setDataSource("api");
+      setTasks([]);
+      resetModal();
+      handleClearFilters();
+      setIsAuthModalOpen(false);
+      setAuthForm(EMPTY_AUTH_FORM);
+      setApiError("");
+
+      setIsLoading(true);
+      try {
+        const tasksData = await fetchTasks();
+        setTasks(Array.isArray(tasksData) ? tasksData.map(normalizeTask) : []);
+      } catch (taskErr) {
+        if (taskErr.status === 401) {
+          handleSessionExpired("Could not verify your session. Please log in again.");
+        } else {
+          setApiError(
+            taskErr.message || "Logged in, but failed to load tasks from the server."
+          );
+        }
+      } finally {
+        setIsLoading(false);
+      }
+    } catch (err) {
+      setAuthError(
+        err.message ||
+          (authMode === "register"
+            ? "Could not create account."
+            : "Could not log in.")
+      );
+    } finally {
+      setIsAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = () => {
+    clearStoredToken();
+    setCurrentUser(null);
+    setDataSource("guest");
+    setTasks(loadGuestTasks());
+    setApiError("");
+    resetModal();
+    handleClearFilters();
+    setSidebarOpen(false);
   };
 
   const handleSelectFilter = (filter) => {
@@ -286,6 +457,10 @@ export default function App() {
       }
       resetModal();
     } catch (err) {
+      if (err.status === 401) {
+        handleSessionExpired("Your session expired. Please log in again.");
+        return;
+      }
       setFormError(err.message || "Failed to save task to the server.");
     } finally {
       setIsSaving(false);
@@ -316,6 +491,10 @@ export default function App() {
         prev.map((item) => (item.id === task.id ? normalized : item))
       );
     } catch (err) {
+      if (err.status === 401) {
+        handleSessionExpired("Your session expired. Please log in again.");
+        return;
+      }
       setApiError(err.message || "Failed to update task status.");
     } finally {
       setBusyTaskId(null);
@@ -343,20 +522,19 @@ export default function App() {
         resetModal();
       }
     } catch (err) {
+      if (err.status === 401) {
+        handleSessionExpired("Your session expired. Please log in again.");
+        return;
+      }
       setApiError(err.message || "Failed to delete task.");
     } finally {
       setBusyTaskId(null);
     }
   };
 
-  const handleClearFilters = () => {
-    setActiveFilter("All");
-    setPriorityFilter("All");
-    setSearchQuery("");
-  };
-
   const hasActiveFilters =
     activeFilter !== "All" || priorityFilter !== "All" || normalizedQuery !== "";
+  const hasToken = Boolean(getStoredToken());
 
   return (
     <div className="app-layout">
@@ -400,20 +578,56 @@ export default function App() {
           <span className={dataSource === "api" ? "guest-badge connected" : "guest-badge"}>
             {dataSource === "api" ? "MongoDB Live" : "Guest Mode"}
           </span>
-          <p className="sidebar-footer-note">
-            {dataSource === "api"
-              ? "Tasks sync with Express + MongoDB Atlas."
-              : "Tasks save automatically in this browser's localStorage."}
-          </p>
-          {dataSource === "guest" && (
-            <button
-              type="button"
-              className="btn btn-outline btn-sm sidebar-mode-btn"
-              onClick={loadTasksFromApi}
-              disabled={isLoading}
-            >
-              Connect MongoDB
-            </button>
+
+          {currentUser && dataSource === "api" ? (
+            <>
+              <div className="sidebar-user-name">{currentUser.name}</div>
+              <div className="sidebar-user-email">{currentUser.email}</div>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm sidebar-mode-btn"
+                onClick={handleLogout}
+              >
+                Logout
+              </button>
+            </>
+          ) : dataSource === "guest" ? (
+            <>
+              <p className="sidebar-footer-note">
+                Tasks save automatically in this browser&apos;s localStorage.
+              </p>
+              {hasToken ? (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm sidebar-mode-btn"
+                  onClick={loadAuthenticatedBoard}
+                  disabled={isLoading}
+                >
+                  Reconnect MongoDB
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm sidebar-mode-btn"
+                  onClick={() => handleOpenAuthModal("login")}
+                >
+                  Login / Sign Up
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="sidebar-footer-note">
+                Syncing your private tasks with MongoDB Atlas.
+              </p>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm sidebar-mode-btn"
+                onClick={handleLogout}
+              >
+                Logout
+              </button>
+            </>
           )}
         </div>
       </aside>
@@ -449,13 +663,28 @@ export default function App() {
             >
               + New Task
             </button>
-            <button
-              type="button"
-              className="btn btn-outline"
-              title="JWT Auth comes in Level 3"
-            >
-              Login
-            </button>
+            {currentUser && dataSource === "api" ? (
+              <>
+                <span className="user-chip" title={currentUser.email}>
+                  {currentUser.name}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={handleLogout}
+                >
+                  Logout
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => handleOpenAuthModal("login")}
+              >
+                Login
+              </button>
+            )}
           </div>
         </header>
 
@@ -463,9 +692,11 @@ export default function App() {
           <div className="page-header">
             <h1>My Task Board</h1>
             <p>
-              {dataSource === "api"
-                ? "Connected to Express + MongoDB Atlas — changes persist in the database."
-                : "Guest Mode active — changes persist locally across refreshes."}
+              {dataSource === "api" && currentUser
+                ? `Signed in as ${currentUser.name} — tasks sync privately with MongoDB Atlas.`
+                : dataSource === "api"
+                  ? "Connecting to your MongoDB Atlas task board..."
+                  : "Guest Mode active — log in anytime to sync tasks with MongoDB Atlas."}
             </p>
           </div>
 
@@ -473,22 +704,41 @@ export default function App() {
             <div className="api-banner" role="alert">
               <span>{apiError}</span>
               <div className="api-banner-actions">
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  onClick={loadTasksFromApi}
-                  disabled={isLoading}
-                >
-                  Retry
-                </button>
-                {dataSource === "api" && (
-                  <button
-                    type="button"
-                    className="btn btn-outline btn-sm"
-                    onClick={handleUseGuestMode}
-                  >
-                    Use Guest Mode
-                  </button>
+                {dataSource === "api" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={loadAuthenticatedBoard}
+                      disabled={isLoading}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={handleUseGuestMode}
+                    >
+                      Use Guest Mode
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => handleOpenAuthModal("login")}
+                    >
+                      Login
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => setApiError("")}
+                    >
+                      Dismiss
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -575,7 +825,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn btn-primary"
-                      onClick={loadTasksFromApi}
+                      onClick={loadAuthenticatedBoard}
                     >
                       Retry API
                     </button>
@@ -789,6 +1039,153 @@ export default function App() {
                       : "Add Task"}
                 </button>
               </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {isAuthModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="auth-modal-title"
+          onClick={handleCloseAuthModal}
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <h2 id="auth-modal-title">
+                {authMode === "register" ? "Create Account" : "Welcome Back"}
+              </h2>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label="Close auth modal"
+                disabled={isAuthSubmitting}
+                onClick={handleCloseAuthModal}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="auth-tabs" role="tablist" aria-label="Authentication mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === "login"}
+                className={authMode === "login" ? "auth-tab active" : "auth-tab"}
+                disabled={isAuthSubmitting}
+                onClick={() => handleSwitchAuthMode("login")}
+              >
+                Login
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === "register"}
+                className={authMode === "register" ? "auth-tab active" : "auth-tab"}
+                disabled={isAuthSubmitting}
+                onClick={() => handleSwitchAuthMode("register")}
+              >
+                Sign Up
+              </button>
+            </div>
+
+            <form className="task-form" onSubmit={handleAuthSubmit} noValidate>
+              {authMode === "register" && (
+                <div className="form-group">
+                  <label htmlFor="auth-name">Name *</label>
+                  <input
+                    id="auth-name"
+                    name="name"
+                    type="text"
+                    className="form-input"
+                    placeholder="e.g., Arun"
+                    autoComplete="name"
+                    value={authForm.name}
+                    disabled={isAuthSubmitting}
+                    onChange={handleAuthFormChange}
+                  />
+                </div>
+              )}
+
+              <div className="form-group">
+                <label htmlFor="auth-email">Email *</label>
+                <input
+                  id="auth-email"
+                  name="email"
+                  type="email"
+                  className="form-input"
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  value={authForm.email}
+                  disabled={isAuthSubmitting}
+                  onChange={handleAuthFormChange}
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="auth-password">Password *</label>
+                <input
+                  id="auth-password"
+                  name="password"
+                  type="password"
+                  className="form-input"
+                  placeholder={
+                    authMode === "register"
+                      ? "At least 6 characters"
+                      : "Enter your password"
+                  }
+                  autoComplete={
+                    authMode === "register" ? "new-password" : "current-password"
+                  }
+                  value={authForm.password}
+                  disabled={isAuthSubmitting}
+                  onChange={handleAuthFormChange}
+                />
+              </div>
+
+              {authError && <span className="form-error">{authError}</span>}
+
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  disabled={isAuthSubmitting}
+                  onClick={handleCloseAuthModal}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={isAuthSubmitting}
+                >
+                  {isAuthSubmitting
+                    ? "Please wait..."
+                    : authMode === "register"
+                      ? "Create Account"
+                      : "Login"}
+                </button>
+              </div>
+
+              <p className="auth-switch-note">
+                {authMode === "register"
+                  ? "Already have an account? "
+                  : "New to TaskGrid? "}
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={isAuthSubmitting}
+                  onClick={() =>
+                    handleSwitchAuthMode(
+                      authMode === "register" ? "login" : "register"
+                    )
+                  }
+                >
+                  {authMode === "register" ? "Login here" : "Create one"}
+                </button>
+              </p>
             </form>
           </div>
         </div>
